@@ -4,8 +4,8 @@
 
 
 // 1. ENTER YOUR WI-FI DETAILS
-const char* ssid = "WIFI_NAME";
-const char* password = "WIFI_PASSWORD";
+const char* ssid = "OnePlus Nord 5";
+const char* password = "gkki4248";
 
 // 2. CAMERA PIN DEFINITIONS 
 // (Standard for AI-Thinker Module)
