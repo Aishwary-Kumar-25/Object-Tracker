@@ -10,7 +10,7 @@ from PIL import Image, ImageTk
 # 1. SYSTEM CONFIGURATION (UPDATE THESE!)
 # ==========================================
 BLUETOOTH_PORT = 'COM5'          # From your Bluetooth settings
-CAMERA_URL = 'http://192.168.x.x:81/stream' # The IP printed by Arduino IDE
+CAMERA_URL = 'http://172.23.34.78:4747/video'
 MODEL_PATH = 'opencv/best.pt'           # Your trained YOLOv8 model
 
 # The exact names of the cards as defined in your YOLO training data
@@ -44,7 +44,7 @@ except Exception as e:
 
 print("Loading YOLO Model...")
 model = YOLO(MODEL_PATH)
-cap = cv2.VideoCapture(0)
+cap = cv2.VideoCapture(CAMERA_URL)
 
 # ==========================================
 # 3. DASHBOARD LOGIC
@@ -54,12 +54,19 @@ class TrackingDashboard:
         self.root = root
         self.root.title("Autonomous Tracker Dashboard")
         self.is_tracking = False
-
+        
+        self.missed_frames = 0
+        self.MAX_MISSED_FRAMES = 5
+        
+        # --- OPTIMIZATION VARIABLES ---
+        self.missed_frames = 0
+        self.MAX_MISSED_FRAMES = 5
+        
+        # --- SHOCK ABSORBER (SMOOTHING) ---
+        self.smooth_errX = 0.0
+        self.smooth_errSize = 0.0
+        self.alpha = 0.3  # 30% new data, 70% old data (Lower = smoother, but slightly slower reaction)
         # --- UI LAYOUT ---
-        # Video Feed
-        self.video_label = tk.Label(root)
-        self.video_label.pack(pady=10)
-
         # Control Panel
         controls = tk.Frame(root)
         controls.pack(pady=10)
@@ -75,9 +82,14 @@ class TrackingDashboard:
 
         self.telemetry_label = tk.Label(root, text="System: STANDBY", font=("Arial", 14))
         self.telemetry_label.pack(pady=10)
+        
+        # Video Feed
+        self.video_label = tk.Label(root)
+        self.video_label.pack(pady=10)
 
-        # Start Video Loop
-        self.update_video()
+
+        # Start Video Loop AFTER the UI has fully loaded (100ms delay)
+        self.root.after(100, self.update_video)
 
     def toggle_tracking(self):
         self.is_tracking = not self.is_tracking
@@ -92,11 +104,12 @@ class TrackingDashboard:
     def update_video(self):
         ret, frame = cap.read()
         if ret:
+            frame = cv2.resize(frame, (640, 480))
             # Get the selected target name from the dropdown
             selected_target_name = self.target_dropdown.get()
             
             # Run YOLO inference
-            results = model(frame, verbose=False)[0]
+            results = model(frame, conf=0.6, verbose=False)[0]
             
             target_found = False
             frame_center_x = frame.shape[1] // 2
@@ -146,8 +159,16 @@ class TrackingDashboard:
                     cv2.putText(frame, f"LOCKED (PARTIAL): {selected_target_name}", (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2)
 
                 # 3. Calculate Errors for the ESP32
-                errX = obj_center_x - frame_center_x
-                errSize = obj_width - TARGET_WIDTH
+                raw_errX = obj_center_x - frame_center_x
+                raw_errSize = obj_width - TARGET_WIDTH
+
+                # 4. Apply the Shock Absorber (Low-Pass Filter)
+                self.smooth_errX = (self.alpha * raw_errX) + ((1.0 - self.alpha) * self.smooth_errX)
+                self.smooth_errSize = (self.alpha * raw_errSize) + ((1.0 - self.alpha) * self.smooth_errSize)
+
+                # Convert back to integers for the ESP32
+                errX = int(self.smooth_errX)
+                errSize = int(self.smooth_errSize)
 
                 # 4. Transmit to Robot
                 if self.is_tracking and esp32:
@@ -159,9 +180,19 @@ class TrackingDashboard:
                     
 
             # If target wasn't found in this frame
-            if not target_found and self.is_tracking:
-                if esp32: esp32.write(b'<999,999>')
-                self.telemetry_label.config(text="TARGET LOST! Waiting for timeout...")
+            # --- JITTER & LATENCY OPTIMIZATION ---
+            if target_found:
+                self.missed_frames = 0 # Reset patience counter
+            else:
+                self.missed_frames += 1 # Count the missed frame
+                
+                # Only trigger the search protocol if we missed 5 frames in a row
+                if self.missed_frames > self.MAX_MISSED_FRAMES and self.is_tracking:
+                    if esp32: esp32.write(b'<999,999>')
+                    self.telemetry_label.config(text="TARGET LOST! Waiting for timeout...")
+                elif self.is_tracking:
+                    # Target flickered, but we are being patient
+                    self.telemetry_label.config(text="Target flickering... holding steady.")
 
             # Draw permanent center crosshair
             cv2.line(frame, (frame_center_x, 0), (frame_center_x, frame.shape[0]), (255, 0, 0), 1)
